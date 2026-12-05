@@ -13,20 +13,67 @@ def parse(raw: str) -> list[str]:
     return raw.strip().splitlines()
 
 
+def verifier_complexite(lines):
+    count = 0
+    for l in lines:
+        le = len(l)
+        s = set(l)
+        s.discard("?")
+        count = count + pow(le, len(s))
+    return count
+
+# def is_inculde(part, barcode):
+#     # Verifie si "ra" est dans "rararar" : True
+#     # Verifie si "ra" est dans "rar??ar" : True
+#     for i in range(len(barcode)):
+#         c = barcode[i]
+#         if c == "?":
+#             pass
+#         elif c == part[i%len(part)]:
+#             pass
+#         else:
+#             return False
+#     return True
+
+def fill(line, i):
+    min_version = ["?"] * i
+    for j in range(len(line)):
+        c = line[j]
+        if min_version[j%i] == c:
+            pass
+        elif min_version[j%i] == "?":
+            min_version[j%i] = c
+        elif c == "?":
+            pass
+        else:
+            return False
+
+    return "".join(min_version)
+    
+
+def verifier(line):
+    for i in range(1, len(line)):
+        filled = fill(line, i)
+        if filled == False:
+            continue
+        return i
+    return len(line)
+
 def part1(raw: str):
     """Résout la partie 1 et retourne le résultat."""
     lines = parse(raw)
-    # TODO: implémenter la logique de la partie 1
-    _ = lines
-    return None
+    print(verifier_complexite(lines))
+    count = 0
+    for line in lines:
+        count += verifier(line)
+    return count
 
 
 def part2(raw: str):
     """Résout la partie 2 et retourne le résultat."""
     lines = parse(raw)
-    # TODO: implémenter la logique de la partie 2
-    _ = lines
-    return None
+    line = "".join(lines)
+    return verifier(line)
 
 
 if __name__ == "__main__":
