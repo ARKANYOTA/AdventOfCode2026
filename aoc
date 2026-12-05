@@ -1,0 +1,9 @@
+#!/usr/bin/env python3
+"""Point d'entrée exécutable pour la CLI Advent of Code."""
+
+import sys
+
+from aoc_cli.cli import main
+
+if __name__ == "__main__":
+    raise SystemExit(main())
