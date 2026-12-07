@@ -6,9 +6,10 @@ import argparse
 import os
 import sys
 
+from .ai import get_ai_provider
 from .config import day_dir, get_default_year, get_session, load_env, save_env
 from .downloader import DownloadError, download_input
-from .examples import ExampleExtractionError, get_ai_provider, load_or_extract_examples
+from .examples import ExampleExtractionError, load_or_extract_examples
 from .puzzle import PuzzleError, get_puzzle
 from .runner import RunError, run_day, run_example_tests
 from .scaffold import scaffold_day
@@ -325,7 +326,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_test.add_argument("-p", "--part", type=int, choices=[1, 2], help="Teste uniquement la partie 1 ou 2")
     p_test.add_argument("-f", "--force", action="store_true", help="Ré-extrait les exemples avant de tester")
     p_test.add_argument("-v", "--verbose", action="store_true", help="Affiche aussi les print() des tests réussis")
-    p_test.add_argument("--provider", choices=["auto", "openrouter", "agy"], help="Backend IA pour l'extraction")
+    p_test.add_argument("--provider", choices=["agy", "openrouter"], help="Backend IA (défaut: agy)")
     p_test.add_argument("--model", help="Modèle IA à utiliser pour l'extraction")
     p_test.set_defaults(func=_cmd_test)
 
@@ -334,7 +335,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ex.add_argument("day", type=_valid_day, help="Numéro du jour (1-25)")
     p_ex.add_argument("-y", "--year", type=int, default=default_year, help=f"Année (défaut: {default_year})")
     p_ex.add_argument("-f", "--force", action="store_true", help="Force la ré-extraction")
-    p_ex.add_argument("--provider", choices=["auto", "openrouter", "agy"], help="Backend IA pour l'extraction")
+    p_ex.add_argument("--provider", choices=["agy", "openrouter"], help="Backend IA (défaut: agy)")
     p_ex.add_argument("--model", help="Modèle IA à utiliser pour l'extraction")
     p_ex.set_defaults(func=_cmd_examples)
 
@@ -371,7 +372,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cfg = sub.add_parser("config", aliases=["cfg"], help="Configure le cookie de session, l'année par défaut et le backend IA")
     p_cfg.add_argument("session", nargs="?", help="Valeur du cookie 'session' de adventofcode.com")
     p_cfg.add_argument("-y", "--year", type=int, help="Définit l'année par défaut (AOC_YEAR)")
-    p_cfg.add_argument("--provider", choices=["auto", "openrouter", "agy"], help="Backend IA (AOC_AI_PROVIDER)")
+    p_cfg.add_argument("--provider", choices=["agy", "openrouter"], help="Backend IA par défaut (AOC_AI_PROVIDER, défaut: agy)")
     p_cfg.add_argument("--model", help="Définit le modèle IA pour l'extraction (AOC_AI_MODEL)")
     p_cfg.set_defaults(func=_cmd_config)
 

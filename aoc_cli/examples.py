@@ -3,18 +3,11 @@
 from __future__ import annotations
 
 import json
-import os
-import shutil
-import subprocess
-import urllib.error
-import urllib.request
 from pathlib import Path
 from typing import Any
 
-from .config import load_env
+from .ai import AIError, call_agy, call_openrouter, get_ai_provider
 from .puzzle import PART2_MARKER
-
-DEFAULT_OPENROUTER_MODEL = "google/gemini-2.5-flash-lite"
 
 EXAMPLES_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -75,21 +68,6 @@ class ExampleExtractionError(RuntimeError):
     """Erreur lors de l'extraction IA des exemples du sujet."""
 
 
-def _get_env_value(key: str) -> str | None:
-    val = os.environ.get(key) or load_env().get(key)
-    return val.strip() if val and val.strip() else None
-
-
-def get_ai_provider() -> str:
-    """Retourne le provider IA configuré ('auto', 'openrouter' ou 'agy')."""
-    provider = (_get_env_value("AOC_AI_PROVIDER") or "auto").lower()
-    return provider if provider in ("auto", "openrouter", "agy") else "auto"
-
-
-def _get_ai_model() -> str | None:
-    return _get_env_value("AOC_AI_MODEL")
-
-
 def _build_input_hint(input_path: Path | None) -> str:
     if input_path is None or not input_path.exists():
         return ""
@@ -127,221 +105,38 @@ def _build_prompt(sujet_text: str, input_hint: str) -> str:
     )
 
 
-def _delete_agy_conversation(conversation_id: str | None) -> bool:
-    """Supprime la conversation temporaire agy via ConversationService si disponible."""
-    if not conversation_id:
-        return False
-    ls_addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS")
-    csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN")
-    if not ls_addr or not csrf:
-        return False
-
-    url = f"http://{ls_addr}/product.v1.ConversationService/DeleteConversation"
-    body = json.dumps({"conversationId": conversation_id}).encode("utf-8")
-    req = urllib.request.Request(
-        url,
-        data=body,
-        headers={
-            "Content-Type": "application/json",
-            "Connect-Protocol-Version": "1",
-            "x-antigravity-csrf-token": csrf,
-        },
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=5):
-            return True
-    except (urllib.error.URLError, TimeoutError, OSError):
-        return False
-
-
-def extract_examples_with_openrouter(
-    sujet_text: str,
-    input_path: Path | None = None,
-    model: str | None = None,
-    timeout_seconds: int = 60,
-) -> dict[str, Any]:
-    """Appelle OpenRouter en mode stateless (aucune session `/resume` créée)."""
-    api_key = _get_env_value("OPENROUTER_API_KEY")
-    if not api_key:
-        raise ExampleExtractionError("Variable `OPENROUTER_API_KEY` absente.")
-
-    selected_model = model or _get_ai_model() or DEFAULT_OPENROUTER_MODEL
-    prompt = _build_prompt(sujet_text, _build_input_hint(input_path))
-
-    payload = {
-        "model": selected_model,
-        "temperature": 0,
-        "messages": [{"role": "user", "content": prompt}],
-        "response_format": {
-            "type": "json_schema",
-            "json_schema": {
-                "name": "aoc_examples",
-                "strict": True,
-                "schema": EXAMPLES_SCHEMA,
-            },
-        },
-    }
-    req = urllib.request.Request(
-        "https://openrouter.ai/api/v1/chat/completions",
-        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-            "X-Title": "AdventOfCode CLI",
-        },
-        method="POST",
-    )
-
-    try:
-        with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:
-            body = json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")[:300]
-        raise ExampleExtractionError(f"Erreur HTTP {exc.code} OpenRouter : {detail}") from exc
-    except (urllib.error.URLError, json.JSONDecodeError, TimeoutError) as exc:
-        raise ExampleExtractionError(f"Échec de l'appel OpenRouter : {exc}") from exc
-
-    choices = body.get("choices") or []
-    if not choices:
-        raise ExampleExtractionError(f"Réponse OpenRouter vide : {body}")
-
-    content = choices[0].get("message", {}).get("content", "")
-    if isinstance(content, list):
-        content = "".join(part.get("text", "") for part in content if isinstance(part, dict))
-    content = str(content).strip()
-    if content.startswith("```"):
-        content = content.strip("`").lstrip("json").strip()
-
-    try:
-        structured = json.loads(content)
-    except json.JSONDecodeError as exc:
-        raise ExampleExtractionError(f"JSON invalide reçu d'OpenRouter : {content[:300]}") from exc
-
-    return {
-        "part1": _normalize_cases(structured.get("part1", [])),
-        "part2": _normalize_cases(structured.get("part2", [])),
-        "has_part2": PART2_MARKER in sujet_text,
-    }
-
-
-def extract_examples_with_agy(
-    sujet_text: str,
-    input_path: Path | None = None,
-    model: str | None = None,
-    timeout_seconds: int = 120,
-) -> dict[str, Any]:
-    """Appelle `agy -p` avec `--json-schema` et nettoie la session si l'API locale est disponible."""
-    agy_bin = shutil.which("agy")
-    if not agy_bin:
-        raise ExampleExtractionError(
-            "La commande `agy` est introuvable dans le PATH. "
-            "Installe Antigravity CLI (`agy`) ou configure `OPENROUTER_API_KEY`."
-        )
-
-    prompt = _build_prompt(sujet_text, _build_input_hint(input_path))
-    cmd = [
-        agy_bin,
-        "-p",
-        prompt,
-        "--disable-slash-commands",
-        "--output-format",
-        "json",
-        "--json-schema",
-        json.dumps(EXAMPLES_SCHEMA, ensure_ascii=False),
-        "--effort",
-        "low",
-        "--print-timeout",
-        f"{timeout_seconds}s",
-    ]
-
-    selected_model = model or _get_ai_model()
-    if selected_model:
-        cmd.extend(["--model", selected_model])
-
-    try:
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=timeout_seconds + 15,
-            check=False,
-        )
-    except subprocess.TimeoutExpired as exc:
-        raise ExampleExtractionError("Délai dépassé lors de l'appel à `agy`.") from exc
-    except OSError as exc:
-        raise ExampleExtractionError(f"Impossible de lancer `agy` : {exc}") from exc
-
-    raw_stdout = proc.stdout.strip()
-    envelope: dict[str, Any] = {}
-    if raw_stdout:
-        try:
-            parsed = json.loads(raw_stdout)
-            if isinstance(parsed, dict):
-                envelope = parsed
-        except json.JSONDecodeError:
-            pass
-
-    # Supprime immédiatement la conversation temporaire si l'API locale est joignable
-    conv_id = envelope.get("conversation_id")
-    if isinstance(conv_id, str) and conv_id:
-        _delete_agy_conversation(conv_id)
-
-    if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout or "").strip()
-        raise ExampleExtractionError(f"`agy` a échoué (code {proc.returncode}) : {detail}")
-
-    if not envelope:
-        raise ExampleExtractionError(
-            f"Réponse JSON invalide reçue de `agy` : {raw_stdout[:300]}"
-        )
-
-    if envelope.get("status") != "SUCCESS":
-        raise ExampleExtractionError(
-            f"`agy` a retourné le statut {envelope.get('status')!r} : {envelope.get('response', '')}"
-        )
-
-    structured = envelope.get("structured_output")
-    if not isinstance(structured, dict):
-        response_text = str(envelope.get("response", "")).strip()
-        try:
-            structured = json.loads(response_text)
-        except json.JSONDecodeError as exc:
-            raise ExampleExtractionError(
-                "Impossible de lire le JSON structuré retourné par `agy`."
-            ) from exc
-
-    return {
-        "part1": _normalize_cases(structured.get("part1", [])),
-        "part2": _normalize_cases(structured.get("part2", [])),
-        "has_part2": PART2_MARKER in sujet_text,
-    }
-
-
 def extract_examples(
     sujet_text: str,
     input_path: Path | None = None,
     model: str | None = None,
     provider: str | None = None,
 ) -> dict[str, Any]:
-    """Extrait les exemples via OpenRouter (stateless, prioritaire en mode auto) ou `agy`."""
+    """Extrait les exemples via `agy` (par défaut) ou OpenRouter (si demandé)."""
     chosen = (provider or get_ai_provider()).lower()
+    prompt = _build_prompt(sujet_text, _build_input_hint(input_path))
 
-    if chosen == "openrouter":
-        return extract_examples_with_openrouter(sujet_text, input_path=input_path, model=model)
-    if chosen == "agy":
-        return extract_examples_with_agy(sujet_text, input_path=input_path, model=model)
+    try:
+        if chosen == "openrouter":
+            structured = call_openrouter(
+                prompt,
+                json_schema=EXAMPLES_SCHEMA,
+                schema_name="aoc_examples",
+                model=model,
+            )
+        else:
+            structured = call_agy(
+                prompt,
+                json_schema=EXAMPLES_SCHEMA,
+                model=model,
+            )
+    except AIError as exc:
+        raise ExampleExtractionError(str(exc)) from exc
 
-    # Mode auto : OpenRouter (stateless, ne pollue pas /resume) si configuré, sinon agy
-    if _get_env_value("OPENROUTER_API_KEY"):
-        try:
-            return extract_examples_with_openrouter(sujet_text, input_path=input_path, model=model)
-        except ExampleExtractionError:
-            if shutil.which("agy"):
-                return extract_examples_with_agy(sujet_text, input_path=input_path, model=model)
-            raise
-
-    return extract_examples_with_agy(sujet_text, input_path=input_path, model=model)
+    return {
+        "part1": _normalize_cases(structured.get("part1", [])),
+        "part2": _normalize_cases(structured.get("part2", [])),
+        "has_part2": PART2_MARKER in sujet_text,
+    }
 
 
 def _normalize_cases(cases: Any) -> list[dict[str, str]]:

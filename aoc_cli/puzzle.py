@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import json
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from html.parser import HTMLParser
 from pathlib import Path
 
+from .ai import AIError, call_agy, call_openrouter, get_ai_provider
 from .config import get_session
 from .downloader import USER_AGENT
 
@@ -182,9 +184,32 @@ def fetch_puzzle_articles(year: int, day: int) -> list[str]:
     return articles
 
 
+def _ai_translate_markdown(markdown: str) -> str | None:
+    """Traduit un article Markdown entier en une seule requête via `agy` (par défaut) ou OpenRouter."""
+    prompt = (
+        "Traduis cet énoncé Advent of Code de l'anglais vers un français naturel et fidèle.\n"
+        "RÈGLES STRICTES :\n"
+        "- N'utilise AUCUN outil et ne lis/modifie AUCUN fichier : tout le texte est ci-dessous.\n"
+        "- Conserve EXACTEMENT la structure Markdown (`##`, `**`, `- `, liens `[texte](url)`).\n"
+        "- NE MODIFIE JAMAIS le contenu des blocs de code (```...```) ni du code inline (`...`).\n"
+        "- Retourne UNIQUEMENT le Markdown traduit, sans commentaire ni balise autour.\n\n"
+        f"{markdown}"
+    )
+
+    provider = get_ai_provider()
+    try:
+        if provider == "openrouter":
+            text = call_openrouter(prompt)
+        else:
+            text = call_agy(prompt)
+        return text.strip() or None
+    except AIError:
+        return None
+
+
 def _google_translate_chunk(text: str, source: str = "en", target: str = "fr") -> str:
-    """Traduit un bloc de texte via l'endpoint public Google Translate."""
-    params = urllib.parse.urlencode(
+    """Traduit un bloc de texte via Google Translate avec retry/backoff en cas de 429."""
+    body = urllib.parse.urlencode(
         {
             "client": "gtx",
             "sl": source,
@@ -192,78 +217,107 @@ def _google_translate_chunk(text: str, source: str = "en", target: str = "fr") -
             "dt": "t",
             "q": text,
         }
-    )
-    url = f"https://translate.googleapis.com/translate_a/single?{params}"
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            payload = json.loads(resp.read().decode("utf-8"))
-    except (urllib.error.URLError, json.JSONDecodeError, TimeoutError) as exc:
-        raise PuzzleError(f"Échec de la traduction automatique : {exc}") from exc
+    ).encode("utf-8")
+    url = "https://translate.googleapis.com/translate_a/single"
 
-    segments = payload[0] if isinstance(payload, list) and payload else []
-    return "".join(seg[0] for seg in segments if isinstance(seg, list) and seg and seg[0])
+    last_exc: Exception | None = None
+    for attempt in range(4):
+        req = urllib.request.Request(
+            url,
+            data=body,
+            headers={
+                "User-Agent": USER_AGENT,
+                "Content-Type": "application/x-www-form-urlencoded",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+            segments = payload[0] if isinstance(payload, list) and payload else []
+            return "".join(seg[0] for seg in segments if isinstance(seg, list) and seg and seg[0])
+        except urllib.error.HTTPError as exc:
+            last_exc = exc
+            if exc.code == 429 and attempt < 3:
+                time.sleep(1.5 * (2**attempt))
+                continue
+            raise PuzzleError(
+                f"Échec de la traduction automatique (HTTP {exc.code} : {exc.reason}).\n"
+                "Astuce : réessaie dans quelques secondes, ou utilise `--no-translate`."
+            ) from exc
+        except (urllib.error.URLError, json.JSONDecodeError, TimeoutError) as exc:
+            last_exc = exc
+            if attempt < 2:
+                time.sleep(1.0)
+                continue
+            raise PuzzleError(f"Échec de la traduction automatique : {exc}") from exc
+
+    raise PuzzleError(f"Échec de la traduction automatique : {last_exc}")
+
+
+def _google_translate_markdown(markdown: str) -> str:
+    """Traduit un texte Markdown en regroupant les blocs (1-2 requêtes max) pour éviter les 429."""
+    placeholders: dict[str, str] = {}
+
+    def _protect(match: re.Match[str]) -> str:
+        key = f"ZXQPROT{len(placeholders)}ZXQ"
+        placeholders[key] = match.group(0)
+        return key
+
+    # Protège d'abord les blocs ```...``` puis le code inline `...`
+    protected = re.sub(r"```[\s\S]*?```", _protect, markdown)
+    protected = re.sub(r"`[^`]+`", _protect, protected)
+
+    # Découpe en gros paquets (~3000 caractères) sur les sauts de paragraphe
+    paragraphs = protected.split("\n\n")
+    chunks: list[str] = []
+    current: list[str] = []
+    current_len = 0
+
+    for para in paragraphs:
+        if current and current_len + len(para) + 2 > 3000:
+            chunks.append("\n\n".join(current))
+            current = [para]
+            current_len = len(para)
+        else:
+            current.append(para)
+            current_len += len(para) + 2
+    if current:
+        chunks.append("\n\n".join(current))
+
+    translated_chunks: list[str] = []
+    for idx, chunk in enumerate(chunks):
+        if idx > 0:
+            time.sleep(0.5)
+        translated_chunks.append(_google_translate_chunk(chunk))
+
+    translated = "\n\n".join(translated_chunks)
+
+    # Restaure dans l'ordre inverse (inline puis blocs)
+    for key, original in reversed(list(placeholders.items())):
+        translated = translated.replace(key, original)
+
+    return translated
 
 
 def translate_markdown_to_fr(markdown: str) -> str:
-    """Traduit un texte Markdown en français tout en préservant les blocs de code."""
-    # Découpe en préservant les blocs de code ```...``` intacts
-    parts = re.split(r"(```[\s\S]*?```)", markdown)
-    translated_parts: list[str] = []
+    """Traduit un article Markdown en français (`agy` par défaut, sinon Google Translate groupé)."""
+    translated = _ai_translate_markdown(markdown)
+    if translated is not None:
+        return translated
+    return _google_translate_markdown(markdown)
 
-    for part in parts:
-        if part.startswith("```"):
-            translated_parts.append(part)
-            continue
 
-        # Traite paragraphe par paragraphe pour conserver la mise en forme Markdown
-        paragraphs = part.split("\n\n")
-        out_paragraphs: list[str] = []
-
-        for para in paragraphs:
-            if not para.strip():
-                out_paragraphs.append(para)
-                continue
-
-            # Protège le code inline (`...`) et les liens [texte](url)
-            placeholders: dict[str, str] = {}
-
-            def _protect_code(match: re.Match[str]) -> str:
-                key = f"ZXQCODE{len(placeholders)}ZXQ"
-                placeholders[key] = match.group(0)
-                return key
-
-            protected = re.sub(r"`[^`]+`", _protect_code, para)
-
-            # Traduit ligne par ligne si c'est une liste à puces ou un titre
-            lines = protected.splitlines()
-            if len(lines) > 1 and any(line.lstrip().startswith(("- ", "## ")) for line in lines):
-                tr_lines = []
-                for line in lines:
-                    if not line.strip():
-                        tr_lines.append(line)
-                    elif line.startswith("## "):
-                        tr_lines.append("## " + _google_translate_chunk(line[3:]))
-                    elif line.startswith("- "):
-                        tr_lines.append("- " + _google_translate_chunk(line[2:]))
-                    else:
-                        tr_lines.append(_google_translate_chunk(line))
-                translated = "\n".join(tr_lines)
-            else:
-                if protected.startswith("## "):
-                    translated = "## " + _google_translate_chunk(protected[3:])
-                else:
-                    translated = _google_translate_chunk(protected)
-
-            # Restaure les segments de code protégés
-            for key, original in placeholders.items():
-                translated = translated.replace(key, original)
-
-            out_paragraphs.append(translated)
-
-        translated_parts.append("\n\n".join(out_paragraphs))
-
-    return "".join(translated_parts)
+def _extract_cached_part1(existing_doc: str) -> str | None:
+    """Récupère la section Étape 1 déjà traduite dans un sujet.md existant."""
+    marker = "### Étape 1\n\n"
+    start = existing_doc.find(marker)
+    if start == -1:
+        return None
+    rest = existing_doc[start + len(marker) :]
+    end = rest.find("\n\n---\n\n")
+    part1_body = rest[:end] if end != -1 else rest
+    return part1_body.strip() or None
 
 
 def format_puzzle_document(
@@ -271,6 +325,7 @@ def format_puzzle_document(
     day: int,
     articles: list[str],
     translate: bool = True,
+    cached_part1: str | None = None,
 ) -> str:
     """Formate le document final (Étape 1 + Étape 2 si débloquée), traduit si demandé."""
     sections: list[str] = [
@@ -279,7 +334,11 @@ def format_puzzle_document(
     ]
 
     for idx, article in enumerate(articles, start=1):
-        content = translate_markdown_to_fr(article) if translate else article
+        if idx == 1 and translate and cached_part1:
+            content = cached_part1
+        else:
+            content = translate_markdown_to_fr(article) if translate else article
+
         if idx == 1:
             sections.append(f"### Étape 1\n\n{content}")
         elif idx == 2:
@@ -307,15 +366,24 @@ def get_puzzle(
 
     Retourne `(contenu, nb_etapes, depuis_cache)`.
     Si le fichier existe déjà mais ne contient pas l'Étape 2, on re-télécharge automatiquement
-    pour vérifier si l'Étape 2 a été débloquée.
+    pour vérifier si l'Étape 2 a été débloquée (en réutilisant l'Étape 1 déjà traduite).
     """
+    cached_part1: str | None = None
     if dest.exists() and not force:
         existing = dest.read_text(encoding="utf-8")
         if PART2_MARKER in existing:
             return existing, 2, True
+        if translate:
+            cached_part1 = _extract_cached_part1(existing)
 
     articles = fetch_puzzle_articles(year, day)
-    doc = format_puzzle_document(year, day, articles, translate=translate)
+    doc = format_puzzle_document(
+        year,
+        day,
+        articles,
+        translate=translate,
+        cached_part1=cached_part1,
+    )
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_text(doc, encoding="utf-8")
     return doc, len(articles), False
